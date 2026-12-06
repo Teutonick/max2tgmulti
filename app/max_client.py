@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import random
 import time
@@ -8,6 +7,8 @@ from enum import IntEnum
 from typing import Any
 
 import aiohttp
+
+from .max_wire import FrameError, decode_frame, encode_frame
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +50,27 @@ _HTTP_HEADERS = {
 }
 
 
+def _hello_payload(device_id: str) -> dict:
+    # Keep the hello shape in sync with the current MAX web transport.
+    return {
+        "deviceId": device_id,
+        "userAgent": {
+            "deviceType": "WEB",
+            "pushDeviceType": "WEBPUSH",
+            "locale": "ru",
+            "deviceLocale": "ru",
+            "osVersion": "Windows",
+            "deviceName": "Google Chrome 131.0",
+            "headerUserAgent": _USER_AGENT,
+            "isPwa": False,
+            "appVersion": "26.11.9",
+            "screen": "1920x1080 1.0x",
+            "timezone": "Europe/Moscow",
+        },
+        "clientSessionId": time.time_ns() // 1_000_000,
+    }
+
+
 async def validate_max_credentials(token: str, device_id: str, timeout_sec: float = 12.0) -> bool | None:
     """Validate Max credentials by performing WS handshake + auth snapshot."""
     if not token or not device_id:
@@ -57,38 +79,28 @@ async def validate_max_credentials(token: str, device_id: str, timeout_sec: floa
     deadline = time.monotonic() + max(3.0, float(timeout_sec))
     auth_sent = False
     try:
-        async with aiohttp.ClientSession(headers=_BROWSER_HEADERS) as session:
-            async with session.ws_connect(MaxClient.WS_URL, headers=_WS_HEADERS, ssl=False) as ws:
+        async with aiohttp.ClientSession(
+            headers=_BROWSER_HEADERS,
+            timeout=aiohttp.ClientTimeout(total=max(3.0, float(timeout_sec))),
+        ) as session:
+            async with session.ws_connect(MaxClient.WS_URL, headers=_WS_HEADERS) as ws:
                 async def _send(opcode: int, payload: dict) -> None:
                     nonlocal seq
-                    pkt = {
-                        "ver": 11,
-                        "cmd": 0,
-                        "seq": seq,
-                        "opcode": opcode,
-                        "payload": payload,
-                    }
+                    frame = encode_frame(0, seq, opcode, payload)
                     seq += 1
-                    await ws.send_str(json.dumps(pkt, ensure_ascii=False))
+                    await ws.send_bytes(frame)
 
-                await _send(
-                    OpCode.HANDSHAKE,
-                    {
-                        "deviceId": device_id,
-                        "userAgent": {
-                            "deviceType": "WEB",
-                            "deviceName": "Chrome 131.0.0.0",
-                        },
-                        "appVersion": "25.12.11",
-                    },
-                )
+                await _send(OpCode.HANDSHAKE, _hello_payload(device_id))
 
                 while time.monotonic() < deadline:
                     timeout_left = max(0.2, deadline - time.monotonic())
                     msg = await ws.receive(timeout=timeout_left)
-                    if msg.type != aiohttp.WSMsgType.TEXT:
+                    if msg.type != aiohttp.WSMsgType.BINARY:
                         return None
-                    data = json.loads(msg.data)
+                    try:
+                        data = decode_frame(msg.data)
+                    except FrameError:
+                        continue
                     op = data.get("opcode")
                     cmd = data.get("cmd")
                     if op == OpCode.HANDSHAKE and cmd == 1 and not auth_sent:
@@ -141,7 +153,7 @@ class MaxMessage:
 
 
 class MaxClient:
-    WS_URL = "wss://ws-api.oneme.ru/websocket"
+    WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
     RECONNECT_SEC = 5
 
@@ -166,6 +178,7 @@ class MaxClient:
         self._dispatch_counter = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._stop_event = asyncio.Event()
+        self._ready_task: asyncio.Task | None = None
 
     # ── decorator API ──────────────────────────────────────────────
 
@@ -179,21 +192,27 @@ class MaxClient:
 
     # ── transport ──────────────────────────────────────────────────
 
-    async def _send(self, opcode: int, payload: dict) -> int:
-        if not self._ws or self._ws.closed:
+    async def _send(
+        self, opcode: int, payload: dict, *, pending: asyncio.Future | None = None,
+    ) -> int:
+        ws = self._ws
+        if ws is None or ws.closed:
             return -1
         seq = self._seq
-        pkt = {
-            "ver": 11,
-            "cmd": 0,
-            "seq": seq,
-            "opcode": opcode,
-            "payload": payload,
-        }
-        self._seq += 1
+        self._seq = -32768 if seq == 32767 else seq + 1
+        while seq in self._pending:
+            seq = self._seq
+            self._seq = -32768 if seq == 32767 else seq + 1
+        frame = encode_frame(0, seq, opcode, payload)
         log.debug("account=%s >>> SEND op=%d seq=%d", self.account_id, opcode, seq)
-        raw = json.dumps(pkt, ensure_ascii=False)
-        await self._ws.send_str(raw)
+        if pending is not None:
+            self._pending[seq] = pending
+        try:
+            await ws.send_bytes(frame)
+        except (Exception, asyncio.CancelledError):
+            if pending is not None and self._pending.get(seq) is pending:
+                self._pending.pop(seq, None)
+            raise
         return seq
 
     async def cmd(
@@ -204,17 +223,21 @@ class MaxClient:
         timeout_log_level: int = logging.WARNING,
     ) -> dict:
         """Send a request and wait for the response (cmd=1 with same seq)."""
-        loop = asyncio.get_event_loop()
-        fut: asyncio.Future[dict] = loop.create_future()
-        seq = await self._send(opcode, payload)
-        self._pending[seq] = fut
+        ws = self._ws
+        if ws is None or ws.closed:
+            return {}
+        fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        seq = await self._send(opcode, payload, pending=fut)
         try:
+            if self._ws is not ws or ws.closed:
+                return {}
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             log.log(timeout_log_level, "cmd timeout account=%s op=%d seq=%d", self.account_id, opcode, seq)
             return {}
         finally:
-            self._pending.pop(seq, None)
+            if self._pending.get(seq) is fut:
+                self._pending.pop(seq, None)
 
     async def _heartbeat_loop(self):
         while True:
@@ -232,36 +255,34 @@ class MaxClient:
     async def run(self):
         async with aiohttp.ClientSession(headers=_BROWSER_HEADERS) as session:
             self._session = session
+            failures = 0
             while not self._stop_event.is_set():
                 try:
                     log.info("Connecting account=%s to %s ...", self.account_id, self.WS_URL)
                     async with session.ws_connect(
-                        self.WS_URL, headers=_WS_HEADERS, ssl=False
+                        self.WS_URL, headers=_WS_HEADERS
                     ) as ws:
                         self._ws = ws
                         self._seq = 0
                         self._pending.clear()
 
                         log.info("Connected account=%s. Sending handshake...", self.account_id)
-                        await self._send(
-                            OpCode.HANDSHAKE,
-                            {
-                                "deviceId": self.device_id,
-                                "userAgent": {
-                                    "deviceType": "WEB",
-                                    "deviceName": "Chrome 131.0.0.0",
-                                },
-                                "appVersion": "25.12.11",
-                            },
-                        )
+                        await self._send(OpCode.HANDSHAKE, _hello_payload(self.device_id))
 
                         self._heartbeat_task = asyncio.create_task(
                             self._heartbeat_loop()
                         )
 
                         async for msg in ws:
-                            if msg.type == aiohttp.WSMsgType.TEXT:
-                                await self._handle(json.loads(msg.data))
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                try:
+                                    data = decode_frame(msg.data)
+                                except FrameError as exc:
+                                    log.debug("Invalid MAX frame account=%s: %s", self.account_id, exc)
+                                    continue
+                                await self._handle(data)
+                                if self._my_id is not None:
+                                    failures = 0
                             elif msg.type in (
                                 aiohttp.WSMsgType.CLOSED,
                                 aiohttp.WSMsgType.ERROR,
@@ -269,12 +290,18 @@ class MaxClient:
                                 log.warning("WebSocket closed/error account=%s type=%s", self.account_id, msg.type)
                                 break
 
+                except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as exc:
+                    log.warning("MAX connection error account=%s: %s", self.account_id, exc)
                 except Exception:
                     log.exception("Connection error account=%s", self.account_id)
 
                 finally:
-                    if self._heartbeat_task:
-                        self._heartbeat_task.cancel()
+                    self._ws = None
+                    self._my_id = None
+                    for task in (self._heartbeat_task, self._ready_task):
+                        if task and not task.done():
+                            task.cancel()
+                    self._ready_task = None
                     for fut in self._pending.values():
                         if not fut.done():
                             fut.cancel()
@@ -282,8 +309,13 @@ class MaxClient:
 
                 if self._stop_event.is_set():
                     break
-                log.info("Reconnecting account=%s in %ds...", self.account_id, self.RECONNECT_SEC)
-                await asyncio.sleep(self.RECONNECT_SEC)
+                delay = min(60, self.RECONNECT_SEC * 2 ** min(failures, 4))
+                failures += 1
+                log.debug("Reconnecting account=%s in %ds...", self.account_id, delay)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -334,11 +366,22 @@ class MaxClient:
             )
 
         elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
-            self._my_id = payload.get("profile", {}).get("id")
+            profile = payload.get("profile") or {}
+            contact = profile.get("contact") or {}
+            normalized_profile = {**contact, **profile}
+            for key in ("id", "names"):
+                if not normalized_profile.get(key) and key in contact:
+                    normalized_profile[key] = contact[key]
+            self._my_id = normalized_profile.get("id")
             log.info("Authorized account=%s my_id=%s", self.account_id, self._my_id)
 
             if self._on_ready_cb:
-                await self._on_ready_cb(payload)
+                # The ready callback can issue RPCs, so do not block the reader.
+                if self._ready_task and not self._ready_task.done():
+                    self._ready_task.cancel()
+                snapshot = {**payload, "profile": normalized_profile}
+                self._ready_task = asyncio.create_task(self._on_ready_cb(snapshot))
+                self._ready_task.add_done_callback(self._log_message_task_result)
 
         elif op == OpCode.AUTH_SNAPSHOT and cmd == 3:
             err_code = payload.get("error") if isinstance(payload, dict) else None
@@ -354,7 +397,9 @@ class MaxClient:
                     task = asyncio.create_task(self._on_message_cb(msg))
                     task.add_done_callback(self._log_message_task_result)
 
-        elif op in (OpCode.HEARTBEAT_PING,):
+        elif op == OpCode.HEARTBEAT_PING:
+            if cmd == 0:
+                await self._send(OpCode.HEARTBEAT_PING, {"interactive": True})
             log.debug("Heartbeat account=%s op=%s", self.account_id, op)
 
         elif cmd not in (1, 3):
