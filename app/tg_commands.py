@@ -5,6 +5,7 @@ import time
 from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -311,8 +312,28 @@ async def _on_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(_user_help())
 
 
+async def _remove_credentials_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if not context.args:
+        return True  # Leave a bare help command alone.
+    message = update.message
+    try:
+        if await message.delete():
+            return True
+    except TelegramError:
+        pass
+    # Do not quote the original or log the Telegram error body.
+    await message.reply_text(
+        "⚠️ Не удалось удалить сообщение с реквизитами. Удалите его вручную. "
+        "Привязка не выполнялась.",
+        do_quote=False,
+    )
+    return False
+
+
 async def _on_register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_private_chat(update):
+    if not _is_private_chat(update) or update.message is None:
+        return
+    if not await _remove_credentials_message(update, context):
         return
     if not await _ensure_terms_accepted(update, context):
         return
@@ -392,7 +413,9 @@ async def _on_register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def _on_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_private_chat(update):
+    if not _is_private_chat(update) or update.message is None:
+        return
+    if not await _remove_credentials_message(update, context):
         return
     if not await _ensure_terms_accepted(update, context):
         return

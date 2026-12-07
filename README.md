@@ -53,7 +53,7 @@
    - `__oneme_auth` → это ваш `MAX_TOKEN`
    - `__oneme_device_id` → это ваш `MAX_DEVICE_ID`
 
-> **Важно:** не делитесь этими значениями — они дают полный доступ к вашему аккаунту Max.
+> **Важно:** не делитесь этими значениями — они дают полный доступ к вашему аккаунту Max. Бот удаляет новые сообщения с аргументами `/register` и `/bind` в личке перед привязкой. Старые сообщения удалите вручную; если реквизиты уже утекли, отзовите сессию MAX.
 
 ### Telegram: токен бота и chat ID
 
@@ -268,7 +268,7 @@ Real-time message forwarding from **Max** messenger (max.ru) to **Telegram** —
    - `__oneme_auth` → this is your `MAX_TOKEN`
    - `__oneme_device_id` → this is your `MAX_DEVICE_ID`
 
-> **Important:** do not share these values — they grant full access to your Max account.
+> **Important:** do not share these values — they grant full access to your Max account. The bot deletes new private messages containing `/register` or `/bind` arguments before linking. Delete older messages yourself; revoke the MAX session if its credentials were exposed.
 
 ### Telegram: bot token and chat ID
 

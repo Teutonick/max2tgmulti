@@ -1,6 +1,8 @@
 import asyncio
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import msgpack
 
 from app.max_client import MaxClient, OpCode, _hello_payload
@@ -47,6 +49,50 @@ class ClientTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client._pending)
         second = MaxClient("other", "other-device", account_id=8)
         self.assertEqual(second._seq, 0)
+
+    async def test_chat_lookup_uses_the_batch_payload_on_first_request(self):
+        client = MaxClient("test-token", "test-device", account_id=7)
+        response = {"chats": [{"id": 42, "title": "Test"}]}
+        client.cmd = AsyncMock(return_value=response)
+        self.assertEqual(await client.fetch_chat(42), response)
+        self.assertEqual(client.cmd.await_count, 1)
+        self.assertEqual(client.cmd.await_args.args, (OpCode.CHAT_GET, {"chatIds": [42]}))
+
+    async def test_socket_end_logs_close_code_and_returns_empty_pending_rpc(self):
+        client = MaxClient("test-token", "test-device", account_id=7)
+        entered = asyncio.Event()
+        end = asyncio.Event()
+        socket = MagicMock()
+        socket.closed = False
+        socket.close_code = 1000
+        socket.exception.return_value = None
+        socket.send_bytes = AsyncMock()
+
+        async def frames():
+            entered.set()
+            await end.wait()
+            return
+            yield  # Async iterator with no application frames.
+
+        socket.__aiter__.side_effect = frames
+
+        session = MagicMock()
+        session.ws_connect.return_value.__aenter__.return_value = socket
+        with patch.object(aiohttp, "ClientSession") as create_session:
+            create_session.return_value.__aenter__.return_value = session
+            with self.assertLogs("app.max_client", level="WARNING") as logs:
+                runner = asyncio.create_task(client.run())
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+                    lookup = asyncio.create_task(client.fetch_chat(42))
+                    await asyncio.sleep(0)
+                    self.assertTrue(client._pending)
+                    end.set()
+                    self.assertEqual(await asyncio.wait_for(lookup, timeout=2), {})
+                finally:
+                    client._stop_event.set()
+                    await asyncio.wait_for(runner, timeout=2)
+            self.assertIn("close_code=1000", " ".join(logs.output))
 
     async def test_new_profile_shape_feeds_legacy_callback(self):
         c = MaxClient("test-token", "test-device", account_id=9)

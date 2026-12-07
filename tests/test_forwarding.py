@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, create_autospec
+
+from app.max_client import MAX_IMAGE_DOWNLOAD_BYTES, MaxMessage, OpCode
+from app.max_listener import OVERSIZED_NOTICE, create_max_client
+from app.max_wire import decode_frame, encode_frame
+from app.message_queue import QueuedTelegramSender
+from app.tg_sender import TG_MAX_LENGTH, TelegramSender
+
+
+def sample_event(chat_id=42, *, kind="DIALOG", message_id="m1", sender=2, text="x < y & z",
+                 attaches=None, link=None):
+    return {
+        "chatId": chat_id,
+        "chat": {"id": chat_id, "type": kind, "title": "Room <one>"},
+        "message": {"id": message_id, "sender": sender, "text": text, "time": 1000,
+                    "attaches": attaches or [], "link": link or {}},
+    }
+
+
+class ForwardingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.sender = create_autospec(TelegramSender, instance=True)
+        self.metrics = AsyncMock()
+        self.client = self.make_client(self.sender)
+        # A synthetic MAX snapshot sets the identity used for echo suppression.
+        await self.client._handle({
+            "cmd": 1, "opcode": OpCode.AUTH_SNAPSHOT, "seq": 0,
+            "payload": {"profile": {"contact": {"id": 1}}},
+        })
+        await self.client._ready_task
+
+    def make_client(self, sender, reply_enabled=True, account_id=7, tg_user_id=101):
+        client = create_max_client(
+            account_id, tg_user_id, "fake-max-token", "fake-device", sender,
+            stats_callback=self.metrics, account_label="MAX <work>",
+            reply_enabled=reply_enabled,
+        )
+        client.fetch_contacts = AsyncMock(return_value={})
+        client.fetch_chat = AsyncMock(return_value={})
+        client.download_file = AsyncMock(return_value=None)
+        return client
+
+    async def forward(self, payload):
+        message = self.client._parse_message(payload)
+        self.assertIsInstance(message, MaxMessage)
+        await self.client._on_message_cb(message)
+
+    async def test_binary_dispatch_through_queue_to_telegram_sender(self):
+        delivered = asyncio.Event()
+        target = object.__new__(TelegramSender)
+
+        async def send_message(**_kwargs):
+            delivered.set()
+            return object()
+
+        # Only the external Telegram network call is replaced here.
+        target._bot = SimpleNamespace(send_message=AsyncMock(side_effect=send_message))
+        queue = QueuedTelegramSender(target, workers=1, min_send_interval_ms=0)
+        await queue.start()
+        self.addAsyncCleanup(queue.stop)
+        self.client = self.make_client(queue)
+        payload = sample_event()
+        frame = encode_frame(0, 0, OpCode.DISPATCH, payload)
+        await self.client._handle(decode_frame(frame))
+        await asyncio.wait_for(delivered.wait(), timeout=3)
+        sent = target._bot.send_message.await_args.kwargs
+        self.assertEqual(sent["chat_id"], 101)
+        self.assertIn("x &lt; y &amp; z", sent["text"])
+        self.assertIn("MAX &lt;work&gt;", sent["text"])
+        self.assertEqual(sent["reply_markup"].inline_keyboard[0][0].callback_data, "reply:7:42:dm")
+        self.metrics.assert_awaited_once_with("forward_dm")
+
+    async def test_group_routes_reply_to_right_account_and_escapes_title(self):
+        await self.forward(sample_event(-81, kind="CHAT"))
+        args, kwargs = self.sender.send.await_args
+        self.assertEqual(args[0], 101)
+        self.assertIn("Room &lt;one&gt;", args[1])
+        self.assertEqual(kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "reply:7:-81:group")
+        self.metrics.assert_awaited_once_with("forward_group")
+
+    async def test_channel_does_not_offer_reply(self):
+        await self.forward(sample_event(-99, kind="CHANNEL"))
+        self.assertIsNone(self.sender.send.await_args.kwargs["reply_markup"])
+        self.metrics.assert_awaited_once_with("forward_channel")
+
+    async def test_reply_flag_hides_new_button(self):
+        self.client = self.make_client(self.sender, reply_enabled=False)
+        await self.forward(sample_event())
+        self.assertIsNone(self.sender.send.await_args.kwargs["reply_markup"])
+
+    async def test_own_messages_and_duplicate_events_are_not_forwarded(self):
+        await self.forward(sample_event(sender=1, message_id="self"))
+        await self.forward(sample_event())
+        await self.forward(sample_event())
+        self.sender.send.assert_awaited_once()
+        self.metrics.assert_awaited_once()
+
+    async def test_same_message_id_is_not_shared_between_account_runtimes(self):
+        other = self.make_client(self.sender, account_id=8, tg_user_id=202)
+        payload = sample_event()
+        await self.forward(payload)
+        await other._on_message_cb(other._parse_message(payload))
+        self.assertEqual([call.args[0] for call in self.sender.send.await_args_list], [101, 202])
+
+    async def test_metadata_lookup_failure_does_not_lose_text(self):
+        self.client.fetch_chat.side_effect = TimeoutError
+        self.client.fetch_contacts.side_effect = TimeoutError
+        payload = sample_event()
+        del payload["chat"]
+        with self.assertLogs("app.resolver", level="ERROR"):
+            await self.forward(payload)
+        self.assertIn("x &lt; y", self.sender.send.await_args.args[1])
+
+    async def test_photo_and_document_keep_caption_and_recipient(self):
+        self.client.download_file.return_value = b"media"
+        await self.forward(sample_event(attaches=[{"_type": "PHOTO", "url": "https://i.oneme.ru/image"}]))
+        args, kwargs = self.sender.send_photo.await_args
+        self.assertEqual(args, (101, b"media"))
+        self.assertIn("x &lt; y", kwargs["caption"])
+        await self.forward(sample_event(message_id="m2", attaches=[
+            {"_type": "FILE", "url": "https://fd.oneme.ru/test", "name": "report.pdf"},
+        ]))
+        self.assertEqual(self.sender.send_document.await_args.kwargs["filename"], "report.pdf")
+        self.assertEqual(self.sender.send_document.await_args.args, (101, b"media"))
+
+    async def test_photo_over_size_limit_is_not_downloaded(self):
+        await self.forward(sample_event(attaches=[
+            {"_type": "PHOTO", "url": "https://i.oneme.ru/image", "size": MAX_IMAGE_DOWNLOAD_BYTES + 1},
+        ]))
+        self.client.download_file.assert_not_awaited()
+        self.sender.send_photo.assert_not_awaited()
+        self.assertIn(OVERSIZED_NOTICE, self.sender.send.await_args.args[1])
+
+    async def test_video_uses_preview_if_video_cannot_be_downloaded(self):
+        video_url = "https://maxvd123.okcdn.ru/video"
+        preview_url = "https://pimg.mycdn.me/preview"
+        async def download(url, **_kwargs):
+            return b"preview" if url == preview_url else None
+        self.client.download_file.side_effect = download
+        await self.forward(sample_event(attaches=[{
+            "_type": "VIDEO", "url": video_url, "thumbnail": preview_url,
+        }]))
+        self.assertEqual(
+            [call.args[0] for call in self.client.download_file.await_args_list],
+            [video_url, preview_url],
+        )
+        self.sender.send_video.assert_not_awaited()
+        self.assertEqual(self.sender.send_photo.await_args.args, (101, b"preview"))
+        self.assertIn("превью", self.sender.send_photo.await_args.kwargs["caption"])
+
+    async def test_photo_album_and_reply_button_without_duplicate_uploads(self):
+        self.client.download_file.return_value = b"photo"
+        self.sender.send_media_group.return_value = True
+        await self.forward(sample_event(attaches=[
+            {"_type": "PHOTO", "url": "https://i.oneme.ru/a"},
+            {"_type": "PHOTO", "url": "https://i.oneme.ru/b"},
+        ]))
+        _, items = self.sender.send_media_group.await_args.args
+        self.assertEqual([item["kind"] for item in items], ["photo", "photo"])
+        self.sender.send_photo.assert_not_awaited()
+        self.assertIsNotNone(self.sender.send.await_args.kwargs["reply_markup"])
+
+    async def test_text_splits_for_telegram_and_attaches_button_only_once(self):
+        target = object.__new__(TelegramSender)
+        target._bot = SimpleNamespace(send_message=AsyncMock())
+        reply_markup = object()
+        body = "x" * (TG_MAX_LENGTH + 6)
+        await target.send(101, body, reply_markup=reply_markup)
+        ops = [call.kwargs for call in target._bot.send_message.await_args_list]
+        self.assertEqual("".join(op["text"] for op in ops), body)
+        self.assertEqual([len(op["text"]) for op in ops], [TG_MAX_LENGTH, 6])
+        self.assertEqual([op["reply_markup"] for op in ops], [reply_markup, None])

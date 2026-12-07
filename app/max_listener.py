@@ -234,12 +234,13 @@ async def _send_attaches(
 
     album_candidates: list[dict] = []
     album_indexes: list[int] = []
-    for idx, attach in enumerate(meaningful_attaches):
-        prepared = await _prepare_album_item(attach, client)
-        if prepared is None:
-            continue
-        album_candidates.append(prepared)
-        album_indexes.append(idx)
+    if len(meaningful_attaches) > 1:
+        for idx, attach in enumerate(meaningful_attaches):
+            prepared = await _prepare_album_item(attach, client)
+            if prepared is None:
+                continue
+            album_candidates.append(prepared)
+            album_indexes.append(idx)
 
     caption = f"{header_text}\n{escape(text)}" if text else header_text
     used_album = False

@@ -7,7 +7,9 @@ from enum import IntEnum
 from typing import Any
 
 import aiohttp
+from yarl import URL
 
+from .max_media import PublicMediaResolver, checked_media_url
 from .max_wire import FrameError, decode_frame, encode_frame
 
 log = logging.getLogger(__name__)
@@ -16,6 +18,8 @@ MAX_IMAGE_DOWNLOAD_BYTES = 5 * 1024 * 1024
 MAX_FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = MAX_FILE_DOWNLOAD_BYTES
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
+MAX_MEDIA_REDIRECTS = 3
+_MEDIA_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -174,7 +178,6 @@ class MaxClient:
         self._on_ready_cb = None
         self._on_message_cb = None
         self._heartbeat_task: asyncio.Task | None = None
-        self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._stop_event = asyncio.Event()
@@ -254,7 +257,6 @@ class MaxClient:
 
     async def run(self):
         async with aiohttp.ClientSession(headers=_BROWSER_HEADERS) as session:
-            self._session = session
             failures = 0
             while not self._stop_event.is_set():
                 try:
@@ -287,8 +289,14 @@ class MaxClient:
                                 aiohttp.WSMsgType.CLOSED,
                                 aiohttp.WSMsgType.ERROR,
                             ):
-                                log.warning("WebSocket closed/error account=%s type=%s", self.account_id, msg.type)
                                 break
+
+                        if not self._stop_event.is_set():
+                            error = ws.exception()
+                            log.warning(
+                                "MAX WebSocket ended account=%s close_code=%s error_type=%s",
+                                self.account_id, ws.close_code, type(error).__name__ if error else "-",
+                            )
 
                 except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as exc:
                     log.warning("MAX connection error account=%s: %s", self.account_id, exc)
@@ -302,9 +310,11 @@ class MaxClient:
                         if task and not task.done():
                             task.cancel()
                     self._ready_task = None
+                    # A lost socket makes RPC metadata unavailable, not the
+                    # incoming message task itself cancelled.
                     for fut in self._pending.values():
                         if not fut.done():
-                            fut.cancel()
+                            fut.set_result({})
                     self._pending.clear()
 
                 if self._stop_event.is_set():
@@ -428,14 +438,6 @@ class MaxClient:
         """Fetch chat metadata via WS opcode 48. Returns raw response payload."""
         if chat_id is None:
             return {}
-        # Backend schema may vary; try common variants.
-        resp = await self.cmd(
-            OpCode.CHAT_GET,
-            {"chatId": chat_id},
-            timeout_log_level=logging.DEBUG,
-        )
-        if resp:
-            return resp
         resp = await self.cmd(
             OpCode.CHAT_GET,
             {"chatIds": [chat_id]},
@@ -473,49 +475,47 @@ class MaxClient:
         return resp
 
     async def download_file(self, url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes | None:
-        """Download a file by URL, returning raw bytes or None on failure."""
-        session = getattr(self, "_session", None)
-        close_after = False
-        if session is None or session.closed:
-            session = aiohttp.ClientSession(headers=_BROWSER_HEADERS)
-            close_after = True
+        """Fetch MAX media over verified HTTPS, checking each redirect and DNS answer."""
         try:
-            async with session.get(
-                url, headers=_HTTP_HEADERS, ssl=False,
-                timeout=aiohttp.ClientTimeout(total=120),
-            ) as resp:
-                if resp.status == 200:
-                    try:
-                        declared_size = int(resp.headers.get("Content-Length") or 0)
-                    except ValueError:
-                        declared_size = 0
-                    if declared_size > max_bytes:
-                        log.warning(
-                            "Download skipped account=%s bytes=%d limit=%d",
-                            self.account_id,
-                            declared_size,
-                            max_bytes,
-                        )
-                        return None
-                    data = bytearray()
-                    async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK_BYTES):
-                        if len(data) + len(chunk) > max_bytes:
-                            log.warning(
-                                "Download aborted account=%s bytes>%d",
-                                self.account_id,
-                                max_bytes,
-                            )
+            target = checked_media_url(URL(url))
+            async with asyncio.timeout(120), aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(resolver=PublicMediaResolver()),
+                cookie_jar=aiohttp.DummyCookieJar(),
+                trust_env=False,
+            ) as session:
+                for hop in range(MAX_MEDIA_REDIRECTS + 1):
+                    async with session.get(target, headers=_HTTP_HEADERS, allow_redirects=False) as resp:
+                        if resp.status in _MEDIA_REDIRECT_STATUSES:
+                            location = resp.headers.get("Location")
+                            if not location or hop == MAX_MEDIA_REDIRECTS:
+                                return None
+                            target = checked_media_url(target.join(URL(location)))
+                            continue
+                        if resp.status != 200:
+                            log.warning("Download failed account=%s HTTP %d", self.account_id, resp.status)
                             return None
-                        data.extend(chunk)
-                    log.debug("Downloaded file account=%s bytes=%d", self.account_id, len(data))
-                    return bytes(data)
-                log.warning("Download failed account=%s HTTP %d", self.account_id, resp.status)
-        except Exception:
-            log.exception("Download error account=%s", self.account_id)
-        finally:
-            if close_after:
-                await session.close()
+                        return await self._read_media(resp, max_bytes)
+        except (ValueError, aiohttp.ClientError, OSError, TimeoutError) as exc:
+            # URLs can contain access signatures. Never emit the exception body.
+            log.warning("Download rejected or failed account=%s type=%s", self.account_id, type(exc).__name__)
         return None
+
+    async def _read_media(self, resp: aiohttp.ClientResponse, max_bytes: int) -> bytes | None:
+        try:
+            declared_size = int(resp.headers.get("Content-Length") or 0)
+        except ValueError:
+            declared_size = 0
+        if declared_size > max_bytes:
+            log.warning("Download skipped account=%s bytes=%d limit=%d", self.account_id, declared_size, max_bytes)
+            return None
+        data = bytearray()
+        async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK_BYTES):
+            if len(data) + len(chunk) > max_bytes:
+                log.warning("Download aborted account=%s bytes>%d", self.account_id, max_bytes)
+                return None
+            data.extend(chunk)
+        log.debug("Downloaded file account=%s bytes=%d", self.account_id, len(data))
+        return bytes(data)
 
     # ── message parsing ────────────────────────────────────────────
 
