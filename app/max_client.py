@@ -9,7 +9,7 @@ from typing import Any
 import aiohttp
 from yarl import URL
 
-from .max_media import PublicMediaResolver, checked_media_url
+from .max_media import MediaDestinationError, PublicMediaResolver, checked_media_url
 from .max_wire import FrameError, decode_frame, encode_frame
 
 log = logging.getLogger(__name__)
@@ -476,6 +476,7 @@ class MaxClient:
 
     async def download_file(self, url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes | None:
         """Fetch MAX media over verified HTTPS, checking each redirect and DNS answer."""
+        stage = "initial"
         try:
             target = checked_media_url(URL(url))
             async with asyncio.timeout(120), aiohttp.ClientSession(
@@ -489,12 +490,18 @@ class MaxClient:
                             location = resp.headers.get("Location")
                             if not location or hop == MAX_MEDIA_REDIRECTS:
                                 return None
+                            stage = f"redirect_{hop + 1}"
                             target = checked_media_url(target.join(URL(location)))
                             continue
                         if resp.status != 200:
                             log.warning("Download failed account=%s HTTP %d", self.account_id, resp.status)
                             return None
                         return await self._read_media(resp, max_bytes)
+        except MediaDestinationError as exc:
+            log.warning(
+                "Media destination rejected account=%s stage=%s host=%s reason=%s",
+                self.account_id, stage, exc.host, exc.reason,
+            )
         except (ValueError, aiohttp.ClientError, OSError, TimeoutError) as exc:
             # URLs can contain access signatures. Never emit the exception body.
             log.warning("Download rejected or failed account=%s type=%s", self.account_id, type(exc).__name__)

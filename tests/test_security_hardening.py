@@ -89,7 +89,23 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             result, calls = await self._fetch("https://example.com/private-signature")
         self.assertIsNone(result)
         self.assertEqual(len(calls), 1)
-        self.assertNotIn("private-signature", " ".join(logs.output))
+        message = " ".join(logs.output)
+        self.assertIn("stage=redirect_1 host=example.com reason=host_not_allowed", message)
+        self.assertNotIn("private-signature", message)
+
+    async def test_initial_media_rejection_logs_no_secrets(self):
+        client = object.__new__(MaxClient)
+        client.account_id = 1
+        with patch("app.max_client.aiohttp.ClientSession") as session_type:
+            with self.assertLogs("app.max_client", level="WARNING") as logs:
+                result = await client.download_file(
+                    "https://private-user:private-password@i.oneme.ru/private-path?sig=private-query"
+                )
+        self.assertIsNone(result)
+        session_type.assert_not_called()
+        message = " ".join(logs.output)
+        self.assertIn("stage=initial host=i.oneme.ru reason=url_has_credentials", message)
+        self.assertNotIn("private-", message)
 
     async def test_trusted_redirect_tls_and_stream_limit(self):
         result, calls = await self._fetch("/other", (b"abc",))
