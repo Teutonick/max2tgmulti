@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 
 MAX_IMAGE_DOWNLOAD_BYTES = 5 * 1024 * 1024
 MAX_FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024
+# Telegram uploads video as multipart (50 MB max); leave upload headroom.
+MAX_VIDEO_DOWNLOAD_BYTES = 45_000_000
 MAX_DOWNLOAD_BYTES = MAX_FILE_DOWNLOAD_BYTES
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 MAX_MEDIA_REDIRECTS = 3

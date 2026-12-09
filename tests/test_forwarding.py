@@ -5,7 +5,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, create_autospec
 
-from app.max_client import MAX_IMAGE_DOWNLOAD_BYTES, MaxMessage, OpCode
+from app.max_client import (
+    MAX_FILE_DOWNLOAD_BYTES,
+    MAX_IMAGE_DOWNLOAD_BYTES,
+    MAX_VIDEO_DOWNLOAD_BYTES,
+    MaxMessage,
+    OpCode,
+)
 from app.max_listener import OVERSIZED_NOTICE, create_max_client
 from app.max_wire import decode_frame, encode_frame
 from app.message_queue import QueuedTelegramSender
@@ -170,6 +176,59 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.download_file.await_args.args, (preview_url,))
         self.sender.send_video.assert_not_awaited()
         self.sender.send_photo.assert_awaited_once()
+
+    async def test_video_above_old_limit_downloads_and_keeps_preview_fallback(self):
+        size = 39_342_340  # Content-Length observed for the Yandex clip.
+        preview = "https://iv.okcdn.ru/videoPreview"
+        playback = "https://maxvd123.okcdn.ru/video"
+        mp4 = b"\x00\x00\x00\x18ftypisom"
+        self.client.fetch_video_urls = AsyncMock(return_value=[playback])
+        self.sender.send_video.return_value = True
+        attach = {"_type": "VIDEO", "videoId": 7654, "thumbnail": preview}
+        declared_size = size
+
+        async def chunks(_chunk_size):
+            yield mp4
+
+        async def download(url, *, max_bytes):
+            if url == preview:
+                self.assertEqual(max_bytes, MAX_IMAGE_DOWNLOAD_BYTES)
+                return b"preview"
+            self.assertEqual(url, playback)
+            self.assertEqual(max_bytes, MAX_VIDEO_DOWNLOAD_BYTES)
+            response = SimpleNamespace(
+                headers={"Content-Length": str(declared_size)},
+                content=SimpleNamespace(iter_chunked=chunks),
+            )
+            return await self.client._read_media(response, max_bytes)
+
+        self.client.download_file.side_effect = download
+        await self.forward(sample_event(message_id="470003", attaches=[attach]))
+        self.sender.send_video.assert_awaited_once()
+        self.sender.send_photo.assert_not_awaited()
+
+        declared_size = MAX_VIDEO_DOWNLOAD_BYTES + 1
+        with self.assertLogs("app.max_client", level="WARNING") as logs:
+            await self.forward(sample_event(message_id="470004", attaches=[attach]))
+        self.assertIn("Download skipped", " ".join(logs.output))
+        self.sender.send_video.assert_awaited_once()
+        self.sender.send_photo.assert_awaited_once()
+        self.assertIn("превью", self.sender.send_photo.await_args.kwargs["caption"])
+
+    async def test_size_cap_raised_for_video_files_but_not_documents(self):
+        size = 39_342_340
+        url = "https://fd.oneme.ru/test"
+        self.client.download_file.return_value = b"media"
+        self.sender.send_video.return_value = True
+        for name in ("video.mp4", "report.pdf"):
+            await self.forward(sample_event(message_id=name, attaches=[
+                {"_type": "FILE", "url": url, "name": name, "size": size},
+            ]))
+        self.client.download_file.assert_awaited_once_with(url, max_bytes=MAX_VIDEO_DOWNLOAD_BYTES)
+        self.sender.send_video.assert_awaited_once()
+        self.sender.send_document.assert_not_awaited()
+        self.assertGreater(size, MAX_FILE_DOWNLOAD_BYTES)
+        self.assertIn(OVERSIZED_NOTICE, self.sender.send.await_args.args[1])
 
     async def test_video_lookup_with_invalid_message_id_still_sends_preview(self):
         preview_url = "https://iv.okcdn.ru/videoPreview"

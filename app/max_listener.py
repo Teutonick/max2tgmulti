@@ -3,7 +3,13 @@ from html import escape
 from typing import Awaitable, Callable
 from urllib.parse import unquote, urlparse
 
-from app.max_client import MAX_FILE_DOWNLOAD_BYTES, MAX_IMAGE_DOWNLOAD_BYTES, MaxClient, MaxMessage
+from app.max_client import (
+    MAX_FILE_DOWNLOAD_BYTES,
+    MAX_IMAGE_DOWNLOAD_BYTES,
+    MAX_VIDEO_DOWNLOAD_BYTES,
+    MaxClient,
+    MaxMessage,
+)
 from app.privacy import mask_mapping_values
 from app.resolver import ContactResolver
 from app.tg_sender import TelegramSender, reply_keyboard
@@ -57,7 +63,11 @@ def _safe_int(value, default: int = 0) -> int:
 
 
 def _media_limit_bytes(kind: str) -> int:
-    return MAX_IMAGE_DOWNLOAD_BYTES if kind == "photo" else MAX_FILE_DOWNLOAD_BYTES
+    if kind == "photo":
+        return MAX_IMAGE_DOWNLOAD_BYTES
+    if kind == "video":
+        return MAX_VIDEO_DOWNLOAD_BYTES
+    return MAX_FILE_DOWNLOAD_BYTES
 
 
 def _attachment_declared_size(attach: dict) -> int:
