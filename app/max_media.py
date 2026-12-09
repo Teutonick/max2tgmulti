@@ -9,7 +9,7 @@ from yarl import URL
 # not whole shared CDN domains such as okcdn.ru and mycdn.me.
 _MEDIA_HOSTS = frozenset({
     "i.oneme.ru", "fd.oneme.ru", "iu.oneme.ru", "fu.oneme.ru",
-    "st.max.ru", "pimg.mycdn.me", "vu.okcdn.ru",
+    "st.max.ru", "pimg.mycdn.me", "vu.okcdn.ru", "iv.okcdn.ru",
 })
 _VIDEO_HOST = re.compile(r"maxvd[0-9]+\.okcdn\.ru")
 _IPV6_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
