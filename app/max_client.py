@@ -447,13 +447,21 @@ class MaxClient:
         return resp or {}
 
     async def fetch_video_urls(
-        self, *, chat_id: int, message_id: str, video_id: int, token: str,
+        self, *, chat_id: int, message_id: int | str, video_id: int,
     ) -> list[str]:
         """Resolve downloadable video renditions on the existing MAX session."""
+        # For this binary RPC, preserve the numeric ID as an integer, not a string.
+        # The authenticated, message-scoped request has no attachment token field.
+        message_id_text = str(message_id)
+        if not (1 <= len(message_id_text) <= 19 and message_id_text.isascii() and message_id_text.isdecimal()):
+            return []
+        message_id_int = int(message_id_text)
+        if not 0 < message_id_int < 2**63:
+            return []
         try:
             response = await self.cmd(
                 OpCode.VIDEO_GET,
-                {"chatId": chat_id, "messageId": message_id, "videoId": video_id, "token": token},
+                {"chatId": chat_id, "messageId": message_id_int, "videoId": video_id},
                 timeout=5,
             )
         except (aiohttp.ClientError, OSError, TimeoutError) as exc:

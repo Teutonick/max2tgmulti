@@ -146,11 +146,11 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
             "MP4_360": second, "MP4_720": first,
         })
         self.client.download_file.side_effect = [None, mp4]
-        await self.forward(sample_event(message_id="470001", attaches=[{
+        await self.forward(sample_event(message_id="117756832939189774", attaches=[{
             "_type": "VIDEO", "videoId": 7654, "token": "test-token", "thumbnail": preview_url,
         }]))
         self.client.cmd.assert_awaited_once_with(OpCode.VIDEO_GET, {
-            "chatId": 42, "messageId": "470001", "videoId": 7654, "token": "test-token",
+            "chatId": 42, "messageId": 117756832939189774, "videoId": 7654,
         }, timeout=5)
         self.assertEqual([x.args[0] for x in self.client.download_file.await_args_list], [first, second])
         self.sender.send_video.assert_awaited_once()
@@ -162,12 +162,25 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
         self.client.cmd = AsyncMock(return_value={"EXTERNAL": "https://m.ok.ru/video/123"})
         self.client.download_file.return_value = b"preview"
         await self.forward(sample_event(message_id="470002", attaches=[{
-            "_type": "VIDEO", "videoId": 7654, "token": "test-token", "thumbnail": preview_url,
+            "_type": "VIDEO", "videoId": 7654, "thumbnail": preview_url,
         }]))
-        self.client.cmd.assert_awaited_once()
+        self.client.cmd.assert_awaited_once_with(OpCode.VIDEO_GET, {
+            "chatId": 42, "messageId": 470002, "videoId": 7654,
+        }, timeout=5)
         self.assertEqual(self.client.download_file.await_args.args, (preview_url,))
         self.sender.send_video.assert_not_awaited()
         self.sender.send_photo.assert_awaited_once()
+
+    async def test_video_lookup_with_invalid_message_id_still_sends_preview(self):
+        preview_url = "https://iv.okcdn.ru/videoPreview"
+        self.client.cmd = AsyncMock()
+        self.client.download_file.return_value = b"preview"
+        await self.forward(sample_event(message_id="9223372036854775808", attaches=[{
+            "_type": "VIDEO", "videoId": 7654, "thumbnail": preview_url,
+        }]))
+        self.client.cmd.assert_not_awaited()
+        self.sender.send_photo.assert_awaited_once()
+        self.sender.send_video.assert_not_awaited()
 
     async def test_video_uses_preview_if_video_cannot_be_downloaded(self):
         video_url = "https://maxvd123.okcdn.ru/video"

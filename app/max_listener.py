@@ -154,15 +154,13 @@ async def _download_video_with_fallback(
             return data, _guess_filename_from_url(url, "video.mp4")
 
     video_id = attach.get("videoId")
-    token = attach.get("token")
     if (
         type(chat_id) is int and chat_id != 0
         and isinstance(message_id, (int, str)) and str(message_id) not in ("", "None", "0")
         and type(video_id) is int and video_id > 0
-        and isinstance(token, str) and token
     ):
         playback_urls = await client.fetch_video_urls(
-            chat_id=chat_id, message_id=str(message_id), video_id=video_id, token=token,
+            chat_id=chat_id, message_id=message_id, video_id=video_id,
         )
         candidates = [url for url in playback_urls if url != thumb and url not in urls]
         for url in candidates[:3]:
