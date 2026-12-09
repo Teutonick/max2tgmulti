@@ -140,6 +140,7 @@ class OpCode(IntEnum):
     CHAT_GET = 48
     SEND_MESSAGE = 64
     EDIT_MESSAGE = 67
+    VIDEO_GET = 83
     DISPATCH = 128
 
 
@@ -444,6 +445,28 @@ class MaxClient:
             timeout_log_level=logging.DEBUG,
         )
         return resp or {}
+
+    async def fetch_video_urls(
+        self, *, chat_id: int, message_id: str, video_id: int, token: str,
+    ) -> list[str]:
+        """Resolve downloadable video renditions on the existing MAX session."""
+        try:
+            response = await self.cmd(
+                OpCode.VIDEO_GET,
+                {"chatId": chat_id, "messageId": message_id, "videoId": video_id, "token": token},
+                timeout=5,
+            )
+        except (aiohttp.ClientError, OSError, TimeoutError) as exc:
+            log.warning("MAX video lookup failed account=%s type=%s", self.account_id, type(exc).__name__)
+            return []
+        if not isinstance(response, dict):
+            return []
+        # Prefer a usable rendition within the existing byte limit. Do not fetch
+        # EXTERNAL pages or playlists, and never log signed playback URLs.
+        return list(dict.fromkeys(
+            url for quality in (720, 480, 360, 240, 144, 1080)
+            if isinstance(url := response.get(f"MP4_{quality}"), str) and url.startswith("https://")
+        ))
 
     def _log_message_task_result(self, task: asyncio.Task) -> None:
         if task.cancelled():

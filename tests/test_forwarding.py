@@ -136,6 +136,39 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
         self.sender.send_photo.assert_not_awaited()
         self.assertIn(OVERSIZED_NOTICE, self.sender.send.await_args.args[1])
 
+    async def test_video_without_direct_url_resolves_mp4_on_max(self):
+        preview_url = "https://iv.okcdn.ru/videoPreview"
+        first = "https://maxvd123.okcdn.ru/high"
+        second = "https://maxvd124.okcdn.ru/low"
+        mp4 = b"\x00\x00\x00\x18ftypisom"
+        self.client.cmd = AsyncMock(return_value={
+            "EXTERNAL": "https://m.ok.ru/video/123",
+            "MP4_360": second, "MP4_720": first,
+        })
+        self.client.download_file.side_effect = [None, mp4]
+        await self.forward(sample_event(message_id="470001", attaches=[{
+            "_type": "VIDEO", "videoId": 7654, "token": "test-token", "thumbnail": preview_url,
+        }]))
+        self.client.cmd.assert_awaited_once_with(OpCode.VIDEO_GET, {
+            "chatId": 42, "messageId": "470001", "videoId": 7654, "token": "test-token",
+        }, timeout=5)
+        self.assertEqual([x.args[0] for x in self.client.download_file.await_args_list], [first, second])
+        self.sender.send_video.assert_awaited_once()
+        self.assertEqual(self.sender.send_video.await_args.args, (101, mp4))
+        self.sender.send_photo.assert_not_awaited()
+
+    async def test_video_lookup_without_mp4_still_sends_preview(self):
+        preview_url = "https://iv.okcdn.ru/videoPreview"
+        self.client.cmd = AsyncMock(return_value={"EXTERNAL": "https://m.ok.ru/video/123"})
+        self.client.download_file.return_value = b"preview"
+        await self.forward(sample_event(message_id="470002", attaches=[{
+            "_type": "VIDEO", "videoId": 7654, "token": "test-token", "thumbnail": preview_url,
+        }]))
+        self.client.cmd.assert_awaited_once()
+        self.assertEqual(self.client.download_file.await_args.args, (preview_url,))
+        self.sender.send_video.assert_not_awaited()
+        self.sender.send_photo.assert_awaited_once()
+
     async def test_video_uses_preview_if_video_cannot_be_downloaded(self):
         video_url = "https://maxvd123.okcdn.ru/video"
         preview_url = "https://pimg.mycdn.me/preview"

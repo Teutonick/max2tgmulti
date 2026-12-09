@@ -140,7 +140,9 @@ def _iter_http_urls(value):
                     yield item
 
 
-async def _download_video_with_fallback(attach: dict, client: MaxClient) -> tuple[bytes | None, str]:
+async def _download_video_with_fallback(
+    attach: dict, client: MaxClient, *, chat_id=None, message_id=None,
+) -> tuple[bytes | None, str]:
     urls = list(_iter_http_urls(attach))
     thumb = attach.get("thumbnail")
 
@@ -150,6 +152,28 @@ async def _download_video_with_fallback(attach: dict, client: MaxClient) -> tupl
         data = await _download_limited(client, url, "video")
         if _looks_like_video(data or b""):
             return data, _guess_filename_from_url(url, "video.mp4")
+
+    video_id = attach.get("videoId")
+    token = attach.get("token")
+    if (
+        type(chat_id) is int and chat_id != 0
+        and isinstance(message_id, (int, str)) and str(message_id) not in ("", "None", "0")
+        and type(video_id) is int and video_id > 0
+        and isinstance(token, str) and token
+    ):
+        playback_urls = await client.fetch_video_urls(
+            chat_id=chat_id, message_id=str(message_id), video_id=video_id, token=token,
+        )
+        candidates = [url for url in playback_urls if url != thumb and url not in urls]
+        for url in candidates[:3]:
+            # The same download method enforces HTTPS, host, IP, redirect and size rules.
+            data = await _download_limited(client, url, "video")
+            if _looks_like_video(data or b""):
+                return data, "video.mp4"
+        log.info(
+            "MAX video lookup had no usable rendition account=%s candidates=%d",
+            client.account_id, len(candidates),
+        )
 
     return None, "video.mp4"
 
@@ -161,7 +185,9 @@ def _meaningful_attaches(attaches: list) -> list[dict]:
     ]
 
 
-async def _prepare_album_item(attach: dict, client: MaxClient) -> dict | None:
+async def _prepare_album_item(
+    attach: dict, client: MaxClient, *, chat_id=None, message_id=None,
+) -> dict | None:
     atype = attach.get("_type", "")
 
     if atype == "PHOTO":
@@ -178,7 +204,9 @@ async def _prepare_album_item(attach: dict, client: MaxClient) -> dict | None:
     if atype == "VIDEO":
         if _is_oversized(attach, "video"):
             return None
-        data, filename = await _download_video_with_fallback(attach, client)
+        data, filename = await _download_video_with_fallback(
+            attach, client, chat_id=chat_id, message_id=message_id,
+        )
         if data:
             return {"kind": "video", "data": data, "filename": filename}
         thumb = attach.get("thumbnail")
@@ -215,6 +243,9 @@ async def _send_attaches(
     sender: TelegramSender,
     tg_user_id: int,
     kb=None,
+    *,
+    chat_id=None,
+    message_id=None,
 ) -> None:
     meaningful_attaches = _meaningful_attaches(attaches)
     if not meaningful_attaches:
@@ -236,7 +267,9 @@ async def _send_attaches(
     album_indexes: list[int] = []
     if len(meaningful_attaches) > 1:
         for idx, attach in enumerate(meaningful_attaches):
-            prepared = await _prepare_album_item(attach, client)
+            prepared = await _prepare_album_item(
+                attach, client, chat_id=chat_id, message_id=message_id,
+            )
             if prepared is None:
                 continue
             album_candidates.append(prepared)
@@ -260,7 +293,10 @@ async def _send_attaches(
         cap = header_text
         if not used_album and i == 0 and text:
             cap = caption
-        await _send_attach(attach, client, sender, tg_user_id, cap, kb=kb)
+        await _send_attach(
+            attach, client, sender, tg_user_id, cap, kb=kb,
+            chat_id=chat_id, message_id=message_id,
+        )
         log.debug("Forwarded attach _type=%s -> TG", attach.get("_type"))
     if skipped_count:
         await sender.send(
@@ -276,6 +312,9 @@ async def _send_attach(
     tg_user_id: int,
     header_text: str,
     kb=None,
+    *,
+    chat_id=None,
+    message_id=None,
 ) -> bool:
     """Process and send a single attachment. Returns True if handled."""
     atype = attach.get("_type", "")
@@ -303,7 +342,9 @@ async def _send_attach(
         if _is_oversized(attach, "video"):
             await _send_oversized_notice(sender, tg_user_id, header_text, reply_markup=kb)
             return True
-        data, filename = await _download_video_with_fallback(attach, client)
+        data, filename = await _download_video_with_fallback(
+            attach, client, chat_id=chat_id, message_id=message_id,
+        )
         if data:
             sent = await sender.send_video(tg_user_id, data, caption=header_text, filename=filename, reply_markup=kb)
             if sent:
@@ -452,6 +493,8 @@ async def _handle_linked_message(
         sender=sender,
         tg_user_id=tg_user_id,
         kb=kb,
+        chat_id=inner.get("chatId") or link.get("chatId"),
+        message_id=inner.get("id") or link.get("messageId"),
     )
 
 
@@ -566,6 +609,8 @@ def create_max_client(
                 sender=sender,
                 tg_user_id=tg_user_id,
                 kb=kb,
+                chat_id=msg.chat_id,
+                message_id=msg.message_id,
             )
         else:
             body = escape(msg.text) if msg.text else "<i>[нетекстовое сообщение]</i>"
