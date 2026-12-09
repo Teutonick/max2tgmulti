@@ -32,6 +32,8 @@ class OfflineTelegramRequest(BaseRequest):
 
     async def do_request(self, url, method, request_data=None, **_kwargs):
         self.requests.append((url.rsplit("/", 1)[-1], request_data))
+        if url.endswith("/sendVideo"):
+            return 200, b'{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":101,"type":"private"}}}'
         return 200, b'{"ok":true,"result":[]}'
 
 
@@ -40,14 +42,24 @@ class DeliveryQueueTests(unittest.IsolatedAsyncioTestCase):
         request = OfflineTelegramRequest()
         sender = object.__new__(TelegramSender)
         sender._bot = Bot("12345:local-test-token", request=request, get_updates_request=request)
-        self.assertTrue(await sender.send_media_group(101, [
-            {"kind": "photo", "data": b"image", "filename": "image.jpg"},
-            {"kind": "video", "data": b"video", "filename": "video.mp4"},
-        ], caption="caption"))
-        ((method, body),) = request.requests
+        with patch("app.tg_sender.prepare_video", new=AsyncMock(return_value=(
+            b"video", {"width": 320, "height": 180, "supports_streaming": True},
+        ))):
+            self.assertTrue(await sender.send_video(101, b"source"))
+            self.assertTrue(await sender.send_media_group(101, [
+                {"kind": "photo", "data": b"image", "filename": "image.jpg"},
+                {"kind": "video", "data": b"source", "filename": "video.mp4"},
+            ], caption="caption"))
+        ((single_method, single_body), (method, body)) = request.requests
+        self.assertEqual(single_method, "sendVideo")
+        self.assertEqual(single_body.parameters["width"], 320)
+        self.assertEqual(single_body.parameters["height"], 180)
+        self.assertTrue(single_body.parameters["supports_streaming"])
         self.assertEqual(method, "sendMediaGroup")
         media = json.loads(body.json_parameters["media"])
         self.assertEqual([item["type"] for item in media], ["photo", "video"])
+        self.assertEqual((media[1]["width"], media[1]["height"]), (320, 180))
+        self.assertTrue(media[1]["supports_streaming"])
         files = body.multipart_data
         for item, content in zip(media, (b"image", b"video"), strict=True):
             self.assertTrue(item["media"].startswith("attach://"))

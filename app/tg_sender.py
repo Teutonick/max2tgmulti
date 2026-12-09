@@ -13,6 +13,8 @@ from telegram import (
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TimedOut
 
+from .tg_video import prepare_video
+
 log = logging.getLogger(__name__)
 
 TG_MAX_LENGTH = 4096
@@ -169,6 +171,7 @@ class TelegramSender:
         caption_chunks = self._split_text_for_limit(caption or "", TG_CAPTION_MAX)
         first_caption = caption_chunks[0] if caption_chunks else ""
         overflow = caption_chunks[1:]
+        data, video_kwargs = await prepare_video(data)
         result = await self._retry(
             lambda: self._bot.send_video(
                 chat_id=chat_id,
@@ -176,6 +179,7 @@ class TelegramSender:
                 caption=first_caption or None,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
+                **video_kwargs,
             )
         )
         for chunk in overflow:
@@ -234,6 +238,9 @@ class TelegramSender:
         media = []
         for i, item in enumerate(items):
             data = item["data"]
+            video_kwargs = {}
+            if item["kind"] == "video":
+                data, video_kwargs = await prepare_video(data)
             base_filename = item.get("filename") or (
                 "photo.jpg" if item["kind"] == "photo" else "video.mp4"
             )
@@ -255,6 +262,7 @@ class TelegramSender:
                         media=media_file,
                         caption=media_caption,
                         parse_mode=ParseMode.HTML if media_caption else None,
+                        **video_kwargs,
                     )
                 )
 
