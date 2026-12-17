@@ -270,6 +270,17 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
         self.sender.send_photo.assert_not_awaited()
         self.assertIsNotNone(self.sender.send.await_args.kwargs["reply_markup"])
 
+    async def test_large_videos_are_sent_separately_without_redownload(self):
+        clips = [b"\x00\x00\x00\x18ftypisom" + bytes([i]) for i in range(2)]
+        self.client.download_file.side_effect = clips
+        await self.forward(sample_event(attaches=[
+            {"_type": "VIDEO", "url": f"https://i.oneme.ru/{i}.mp4", "size": 40_000_000}
+            for i in range(2)
+        ]))
+        self.sender.send_media_group.assert_not_awaited()
+        self.assertEqual([c.args[1] for c in self.sender.send_video.await_args_list], clips)
+        self.assertEqual(self.client.download_file.await_count, 2)
+
     async def test_text_splits_for_telegram_and_attaches_button_only_once(self):
         target = object.__new__(TelegramSender)
         target._bot = SimpleNamespace(send_message=AsyncMock())

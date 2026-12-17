@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import random
 import time
@@ -548,14 +549,14 @@ class MaxClient:
         if declared_size > max_bytes:
             log.warning("Download skipped account=%s bytes=%d limit=%d", self.account_id, declared_size, max_bytes)
             return None
-        data = bytearray()
+        data = io.BytesIO()
         async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK_BYTES):
-            if len(data) + len(chunk) > max_bytes:
+            if data.tell() + len(chunk) > max_bytes:
                 log.warning("Download aborted account=%s bytes>%d", self.account_id, max_bytes)
                 return None
-            data.extend(chunk)
-        log.debug("Downloaded file account=%s bytes=%d", self.account_id, len(data))
-        return bytes(data)
+            data.write(chunk)
+        log.debug("Downloaded file account=%s bytes=%d", self.account_id, data.tell())
+        return data.getvalue()
 
     # ── message parsing ────────────────────────────────────────────
 

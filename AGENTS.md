@@ -71,8 +71,9 @@ Telegram commands/replies -> tg_commands -> AccountManager -> MaxClient
   - `send_media_group`
 - If a direct sender method returns a meaningful bool, the queued sender should mirror the caller contract as closely as possible. For queued sends, returning `True` means "accepted into queue", not "Telegram delivery confirmed".
 - Queue jobs enforce tenant isolation: `tenant_tg_user_id` must match `chat_id`.
-- Redis queue payloads use a JSON schema with base64 for bytes. Do not reintroduce pickle or other executable deserialization.
-- Redis queue storage is intended to be non-persistent. Docker Compose disables snapshots/AOF and does not mount a Redis data volume.
+- Redis queue lists hold IDs. Each job hash stores JSON metadata and binary fields with a single TTL. Read legacy base64 jobs only for migration. Never use executable deserialization.
+- Deploy from /opt/max2tg with .venv and systemd (max2tg.service). Use systemctl restart max2tg after updates.
+- Use a dedicated Redis instance with snapshots and AOF disabled to avoid persisting queued media.
 
 ## Storage And Reports
 

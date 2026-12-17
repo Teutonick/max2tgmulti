@@ -76,7 +76,7 @@ Telegram command/reply
 - `app/message_queue.py`
   - Async queued wrapper around `TelegramSender`.
   - Local memory queue by default, optional Redis backend.
-  - Redis payloads are JSON/base64, not pickle, and are intended for volatile delivery queues only.
+  - Redis lists carry job IDs. Expiring hashes hold JSON metadata and raw binary attachments. Retries reuse the hash without extending its TTL.
   - Preserves tenant isolation by checking queued `chat_id` against `tenant_tg_user_id`.
   - Must mirror direct sender methods used by `max_listener`, including `send_media_group()`.
 
@@ -137,13 +137,6 @@ Telegram command/reply
 
 - `requirements.txt`
   - Python dependencies. Includes `tzdata` for IANA timezone support in slim/Windows environments.
-
-- `Dockerfile`
-  - Minimal Python image for the app.
-
-- `docker-compose.yml`
-  - Runs app + Redis. Mounts `./data` to persist SQLite.
-  - Redis persistence is disabled (`--save "" --appendonly no`) so queued media bytes are not written to Redis disk storage.
 
 - `README.md`
   - Human setup and usage instructions in Russian and English.

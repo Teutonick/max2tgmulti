@@ -1,5 +1,4 @@
 import asyncio
-import io
 import logging
 
 from telegram import (
@@ -128,7 +127,7 @@ class TelegramSender:
         await self._retry(
             lambda: self._bot.send_photo(
                 chat_id=chat_id,
-                photo=InputFile(io.BytesIO(data), filename=filename),
+                photo=InputFile(data, filename=filename),
                 caption=first_caption or None,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
@@ -151,7 +150,7 @@ class TelegramSender:
         await self._retry(
             lambda: self._bot.send_document(
                 chat_id=chat_id,
-                document=InputFile(io.BytesIO(data), filename=filename),
+                document=InputFile(data, filename=filename),
                 caption=first_caption or None,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
@@ -175,7 +174,7 @@ class TelegramSender:
         result = await self._retry(
             lambda: self._bot.send_video(
                 chat_id=chat_id,
-                video=InputFile(io.BytesIO(data), filename=filename),
+                video=InputFile(data, filename=filename),
                 caption=first_caption or None,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
@@ -193,7 +192,7 @@ class TelegramSender:
         result = await self._retry(
             lambda: self._bot.send_voice(
                 chat_id=chat_id,
-                voice=InputFile(io.BytesIO(data), filename="voice.ogg"),
+                voice=InputFile(data, filename="voice.ogg"),
                 caption=first_caption or None,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
@@ -204,7 +203,7 @@ class TelegramSender:
             await self._retry(
                 lambda: self._bot.send_audio(
                     chat_id=chat_id,
-                    audio=InputFile(io.BytesIO(data), filename="audio.m4a"),
+                    audio=InputFile(data, filename="audio.m4a"),
                     caption=first_caption or None,
                     parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,
@@ -217,7 +216,7 @@ class TelegramSender:
         await self._retry(
             lambda: self._bot.send_sticker(
                 chat_id=chat_id,
-                sticker=InputFile(io.BytesIO(data), filename="sticker.webp"),
+                sticker=InputFile(data, filename="sticker.webp"),
                 reply_markup=reply_markup,
             )
         )
@@ -245,7 +244,7 @@ class TelegramSender:
                 "photo.jpg" if item["kind"] == "photo" else "video.mp4"
             )
             filename = f"{i}_{base_filename}"
-            media_file = InputFile(io.BytesIO(data), filename=filename, attach=True)
+            media_file = InputFile(data, filename=filename, attach=True)
             media_caption = first_caption if i == 0 and first_caption else None
 
             if item["kind"] == "photo":

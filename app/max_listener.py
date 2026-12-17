@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 from html import escape
 from typing import Awaitable, Callable
 from urllib.parse import unquote, urlparse
@@ -11,6 +12,7 @@ from app.max_client import (
     MaxMessage,
 )
 from app.privacy import mask_mapping_values
+from app.message_queue import QueuedTelegramSender
 from app.resolver import ContactResolver
 from app.tg_sender import TelegramSender, reply_keyboard
 
@@ -271,46 +273,53 @@ async def _send_attaches(
         )
         meaningful_attaches = meaningful_attaches[:MAX_ATTACHMENTS_PER_MESSAGE]
 
-    album_candidates: list[dict] = []
-    album_indexes: list[int] = []
-    if len(meaningful_attaches) > 1:
-        for idx, attach in enumerate(meaningful_attaches):
-            prepared = await _prepare_album_item(
-                attach, client, chat_id=chat_id, message_id=message_id,
-            )
-            if prepared is None:
-                continue
-            album_candidates.append(prepared)
-            album_indexes.append(idx)
-
     caption = f"{header_text}\n{escape(text)}" if text else header_text
-    used_album = False
-
-    album_index_set = set(album_indexes[:10])
-
-    if len(album_candidates) >= 2:
-        used_album = await sender.send_media_group(tg_user_id, album_candidates[:10], caption=caption)
-        if used_album:
-            log.info("Forwarded media group -> TG items=%d", min(len(album_candidates), 10))
-            if kb:
-                await sender.send(tg_user_id, "↩️ <i>Ответ доступен кнопкой ниже</i>", reply_markup=kb)
-
-    for i, attach in enumerate(meaningful_attaches):
-        if used_album and i in album_index_set:
-            continue
-        cap = header_text
-        if not used_album and i == 0 and text:
-            cap = caption
-        await _send_attach(
-            attach, client, sender, tg_user_id, cap, kb=kb,
-            chat_id=chat_id, message_id=message_id,
-        )
-        log.debug("Forwarded attach _type=%s -> TG", attach.get("_type"))
+    lock = sender.media_lock if isinstance(sender, QueuedTelegramSender) else nullcontext()
+    index = 0
+    while index < len(meaningful_attaches):
+        async with lock:
+            index = await _send_media_batch(
+                meaningful_attaches, index, client, sender, tg_user_id,
+                caption if index == 0 else header_text, header_text, kb, chat_id, message_id,
+            )
     if skipped_count:
         await sender.send(
             tg_user_id,
             f"{header_text}\n<i>[пропущено вложений сверх лимита: {skipped_count}]</i>",
         )
+
+
+async def _send_media_batch(attaches, index, client, sender, tg_user_id, caption, header, kb,
+                            chat_id, message_id) -> int:
+    # Stop before fetching another large video. A single item may use the full video limit.
+    items = []
+    size = 0
+    while len(attaches) > 1 and index + len(items) < len(attaches):
+        attach = attaches[index + len(items)]
+        if items and (size >= 8 * 1024 * 1024 or (
+            attach.get("_type") in ("VIDEO", "FILE")
+            and not 0 < _attachment_declared_size(attach) <= 8 * 1024 * 1024 - size
+        )):
+            break
+        item = await _prepare_album_item(attach, client, chat_id=chat_id, message_id=message_id)
+        if item is None:
+            break
+        items.append(item)
+        size += len(item["data"])
+
+    if len(items) >= 2 and await sender.send_media_group(tg_user_id, items, caption=caption):
+        if kb:
+            await sender.send(tg_user_id, "↩️ <i>Ответ доступен кнопкой ниже</i>", reply_markup=kb)
+        return index + len(items)
+    if items:
+        for offset, item in enumerate(items):
+            send = sender.send_video if item["kind"] == "video" else sender.send_photo
+            await send(tg_user_id, item["data"], filename=item["filename"],
+                       caption=header if offset else caption, reply_markup=kb)
+        return index + len(items)
+    await _send_attach(attaches[index], client, sender, tg_user_id, caption, kb=kb,
+                       chat_id=chat_id, message_id=message_id)
+    return index + 1
 
 
 async def _send_attach(

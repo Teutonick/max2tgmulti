@@ -5,6 +5,8 @@ import base64
 import json
 import logging
 import time
+import uuid
+from contextlib import nullcontext
 from typing import Any
 
 from telegram import InlineKeyboardMarkup
@@ -26,23 +28,18 @@ _ALLOWED_QUEUE_METHODS = {
 }
 
 
-def _encode_queue_value(value: Any) -> Any:
-    if isinstance(value, bytes):
-        return {
-            _TYPE_KEY: "bytes",
-            "data": base64.b64encode(value).decode("ascii"),
-        }
-    if isinstance(value, bytearray):
-        return _encode_queue_value(bytes(value))
+def _encode_queue_value(value: Any, blobs: dict) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        field = f"bin{len(blobs)}"
+        blobs[field] = bytes(value)
+        return {_TYPE_KEY: "binary", "field": field}
     if isinstance(value, InlineKeyboardMarkup):
         return {
             _TYPE_KEY: "inline_keyboard_markup",
-            "data": _encode_queue_value(value.to_dict()),
+            "data": _encode_queue_value(value.to_dict(), blobs),
         }
-    if isinstance(value, list):
-        return [_encode_queue_value(item) for item in value]
-    if isinstance(value, tuple):
-        return [_encode_queue_value(item) for item in value]
+    if isinstance(value, (list, tuple)):
+        return [_encode_queue_value(item, blobs) for item in value]
     if isinstance(value, dict):
         if _TYPE_KEY in value:
             raise ValueError(f"Queue payload uses reserved key: {_TYPE_KEY}")
@@ -50,51 +47,56 @@ def _encode_queue_value(value: Any) -> Any:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ValueError(f"Queue payload dict key must be str, got {type(key).__name__}")
-            encoded[key] = _encode_queue_value(item)
+            encoded[key] = _encode_queue_value(item, blobs)
         return encoded
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     raise TypeError(f"Unsupported queue payload value type: {type(value).__name__}")
 
 
-def _decode_queue_value(value: Any) -> Any:
+def _decode_queue_value(value: Any, blobs: dict | None) -> Any:
     if isinstance(value, list):
-        return [_decode_queue_value(item) for item in value]
+        return [_decode_queue_value(item, blobs) for item in value]
     if isinstance(value, dict):
         marker = value.get(_TYPE_KEY)
-        if marker == "bytes":
+        if marker == "binary" and blobs is not None:
+            field = value.get("field")
+            if not isinstance(field, str) or not field.startswith("bin") or field not in blobs:
+                raise ValueError("Missing queue media")
+            return blobs.pop(field)
+        if marker == "bytes" and blobs is None:  # Pending jobs from the previous release.
             raw = value.get("data")
             if not isinstance(raw, str):
                 raise ValueError("Invalid queue bytes payload")
             return base64.b64decode(raw.encode("ascii"), validate=True)
         if marker == "inline_keyboard_markup":
-            data = _decode_queue_value(value.get("data"))
+            data = _decode_queue_value(value.get("data"), blobs)
             if not isinstance(data, dict):
                 raise ValueError("Invalid inline keyboard payload")
             return InlineKeyboardMarkup.de_json(data, None)
         if marker:
             raise ValueError(f"Unsupported queue payload marker: {marker}")
-        return {key: _decode_queue_value(item) for key, item in value.items()}
+        return {key: _decode_queue_value(item, blobs) for key, item in value.items()}
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     raise TypeError(f"Unsupported decoded queue payload value type: {type(value).__name__}")
 
 
-def _serialize_job(job: dict[str, Any]) -> bytes:
+def _serialize_job(job: dict[str, Any], blobs: dict) -> bytes:
     method = job.get("method")
     if method not in _ALLOWED_QUEUE_METHODS:
         raise ValueError(f"Unsupported queued Telegram method: {method}")
     payload = {
         "schema": _JOB_SCHEMA_VERSION,
         "method": method,
-        "kwargs": _encode_queue_value(job.get("kwargs") or {}),
+        "kwargs": _encode_queue_value(job.get("kwargs") or {}, blobs),
         "attempt": int(job.get("attempt", 0)),
         "enqueued_at": float(job.get("enqueued_at", 0.0)),
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def _deserialize_job(payload: bytes) -> dict[str, Any]:
+def _deserialize_job(payload: bytes, blobs: dict | None = None) -> dict[str, Any]:
     try:
         raw = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -104,7 +106,7 @@ def _deserialize_job(payload: bytes) -> dict[str, Any]:
     method = raw.get("method")
     if method not in _ALLOWED_QUEUE_METHODS:
         raise ValueError(f"Unsupported queued Telegram method: {method}")
-    kwargs = _decode_queue_value(raw.get("kwargs") or {})
+    kwargs = _decode_queue_value(raw.get("kwargs") or {}, blobs)
     if not isinstance(kwargs, dict):
         raise ValueError("Queued Telegram kwargs must be a dict")
     return {
@@ -125,7 +127,7 @@ class _LocalQueueBackend:
     async def get(self) -> tuple[dict[str, Any], Any]:
         return await self._queue.get(), None
 
-    def task_done(self, _token: Any = None) -> None:
+    async def task_done(self, _token: Any = None) -> None:
         self._queue.task_done()
 
     async def fail(self, _token: Any, retry_job: dict[str, Any] | None, delay_sec: float) -> None:
@@ -167,42 +169,67 @@ class _RedisQueueBackend:
             self._redis = None
 
     async def put(self, job: dict[str, Any]) -> None:
-        payload = _serialize_job(job)
-        await self._redis.rpush(self._queue_key, payload)
+        fields = {}
+        metadata = _serialize_job(job, fields)
+        prefix = b"media:" if fields else b"text:"
+        token = prefix + uuid.uuid4().hex.encode() + b":0"
+        key = self._job_key(token)
+        fields["meta"] = metadata
+        pipe = self._redis.pipeline(transaction=True)
+        pipe.hset(key, mapping=fields)
+        pipe.expire(key, self._job_ttl_sec)
+        pipe.lpush(self._queue_key, token)
+        await pipe.execute()
 
-    async def get(self) -> tuple[dict[str, Any], bytes]:
+    def _job_key(self, token: bytes) -> bytes:
+        return self._queue_key.encode() + b":job:" + token.rsplit(b":", 1)[0]
+
+    async def reserve(self) -> bytes:
         while True:
-            payload = await self._redis.brpoplpush(
-                self._queue_key,
-                self._processing_key,
-                timeout=1,
-            )
-            if payload:
-                try:
-                    job = _deserialize_job(payload)
-                except ValueError:
-                    log.exception("Dropping invalid Telegram queue job payload")
-                    await self._redis.lrem(self._processing_key, 1, payload)
-                    continue
-                if self._is_expired(job):
-                    await self._redis.lrem(self._processing_key, 1, payload)
-                    continue
-                return job, payload
+            token = await self._redis.brpoplpush(self._queue_key, self._processing_key, timeout=1)
+            if token is not None:
+                return token
 
-    def task_done(self, token: bytes) -> None:
-        if token:
-            asyncio.create_task(self._redis.lrem(self._processing_key, 1, token))
+    async def load(self, token: bytes) -> dict | None:
+        try:
+            if token.startswith((b"media:", b"text:")):
+                fields = await self._redis.hgetall(self._job_key(token))
+                if not fields:
+                    log.warning("Telegram queue job expired or evicted")
+                    return None
+                metadata = fields.pop(b"meta")
+                job = _deserialize_job(metadata, {k.decode(): v for k, v in fields.items()})
+                job["attempt"] = int(token.rsplit(b":", 1)[1])
+            else:
+                job = _deserialize_job(token)
+            return None if self._is_expired(job) else job
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            log.warning("Dropping invalid Telegram queue job")
+            return None
 
-    async def fail(self, token: bytes, retry_job: dict[str, Any] | None, delay_sec: float) -> None:
-        if retry_job is None:
-            await self._redis.lrem(self._processing_key, 1, token)
-            return
-        if self._is_expired(retry_job):
-            await self._redis.lrem(self._processing_key, 1, token)
+    async def task_done(self, token: bytes) -> None:
+        pipe = self._redis.pipeline(transaction=True)
+        pipe.lrem(self._processing_key, 1, token)
+        if token.startswith((b"media:", b"text:")):
+            pipe.delete(self._job_key(token))
+        await pipe.execute()
+
+    async def fail(self, token: bytes, retry_job: dict | None, delay_sec: float) -> None:
+        if retry_job is None or self._is_expired(retry_job):
+            await self.task_done(token)
             return
         if delay_sec > 0:
             await asyncio.sleep(delay_sec)
-        payload = _serialize_job(retry_job)
+        if self._is_expired(retry_job):
+            await self.task_done(token)
+            return
+        if token.startswith((b"media:", b"text:")):
+            # Only the list entry changes. The hash retains its original expiry.
+            payload = token.rsplit(b":", 1)[0] + b":" + str(retry_job["attempt"]).encode()
+        else:
+            legacy = json.loads(token)
+            legacy["attempt"] = retry_job["attempt"]
+            payload = json.dumps(legacy, separators=(",", ":")).encode()
         pipe = self._redis.pipeline(transaction=True)
         pipe.lrem(self._processing_key, 1, token)
         pipe.rpush(self._queue_key, payload)
@@ -210,19 +237,7 @@ class _RedisQueueBackend:
 
     async def _recover_processing(self) -> None:
         moved = 0
-        while True:
-            payload = await self._redis.rpoplpush(self._processing_key, self._queue_key)
-            if payload is None:
-                break
-            try:
-                job = _deserialize_job(payload)
-            except ValueError:
-                log.exception("Dropping invalid Telegram processing queue job payload")
-                await self._redis.lrem(self._queue_key, 1, payload)
-                continue
-            if self._is_expired(job):
-                await self._redis.lrem(self._queue_key, 1, payload)
-                continue
+        while await self._redis.rpoplpush(self._processing_key, self._queue_key) is not None:
             moved += 1
         if moved:
             log.warning("Recovered %d unacked Telegram queue jobs from processing", moved)
@@ -240,7 +255,7 @@ class QueuedTelegramSender:
         sender: TelegramSender,
         redis_url: str | None = None,
         redis_key_prefix: str = "max2tg",
-        workers: int = 3,
+        workers: int = 1,
         min_send_interval_ms: int = 80,
         max_attempts: int = 3,
         retry_delays_sec: list[float] | None = None,
@@ -255,6 +270,7 @@ class QueuedTelegramSender:
         self._stop_event = asyncio.Event()
         self._workers: list[asyncio.Task] = []
         self._rate_lock = asyncio.Lock()
+        self.media_lock = asyncio.Lock()
         self._next_send_ts = 0.0
         self._backend = _LocalQueueBackend()
         self._redis_backend = None
@@ -310,47 +326,58 @@ class QueuedTelegramSender:
 
     async def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
-            token = None
-            job = None
             try:
-                job, token = await self._backend.get()
-                await self._rate_limit()
-                method = job["method"]
-                kwargs = dict(job["kwargs"])
-                tenant_tg_user_id = kwargs.pop("tenant_tg_user_id", None)
-                chat_id = kwargs.get("chat_id")
-                if tenant_tg_user_id is not None and chat_id != tenant_tg_user_id:
-                    raise ValueError(
-                        f"Tenant isolation violation: chat_id={chat_id} tenant={tenant_tg_user_id}"
-                    )
-                await getattr(self._sender, method)(**kwargs)
-                self._backend.task_done(token)
+                await self._process_one()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                log.error("Telegram queue operation failed type=%s", type(exc).__name__)
+                await asyncio.sleep(1)
+
+    async def _process_one(self) -> None:
+        backend = self._backend
+        if isinstance(backend, _RedisQueueBackend):
+            token = await backend.reserve()
+            media = not token.startswith(b"text:")
+        else:
+            job, token = await backend.get()
+            media = job["method"] != "send"
+
+        async with self.media_lock if media else nullcontext():
+            if isinstance(backend, _RedisQueueBackend):
+                job = await backend.load(token)
                 if job is None:
-                    log.exception("Failed to fetch queued Telegram job")
-                    continue
-                attempt = int(job.get("attempt", 0)) + 1
-                if attempt <= self._max_attempts:
-                    job["attempt"] = attempt
-                    idx = min(attempt - 1, len(self._retry_delays) - 1)
-                    delay = float(self._retry_delays[idx])
-                    log.warning(
-                        "Telegram queue send failed; retry %d/%d in %.1fs",
-                        attempt,
-                        self._max_attempts,
-                        delay,
-                        exc_info=True,
-                    )
-                    await self._backend.fail(token, retry_job=job, delay_sec=delay)
-                else:
-                    log.error(
-                        "Telegram queue job dropped after %d attempts",
-                        attempt - 1,
-                        exc_info=True,
-                    )
-                    await self._backend.fail(token, retry_job=None, delay_sec=0.0)
+                    await backend.task_done(token)
+                    return
+            kwargs = dict(job["kwargs"])
+            tenant = kwargs.pop("tenant_tg_user_id", None)
+            if tenant is None or tenant != kwargs.get("chat_id"):
+                log.error("Dropping Telegram queue job with invalid tenant")
+                await backend.task_done(token)
+                return
+            await self._rate_limit()
+            try:
+                result = await getattr(self._sender, job["method"])(**kwargs)
+                if result is False:
+                    raise RuntimeError("Telegram rejected media")
+            except Exception as exc:
+                log.warning("Telegram queue send failed type=%s", type(exc).__name__)
+            else:
+                await backend.task_done(token)
+                return
+
+        attempt = job["attempt"] + 1
+        if attempt > self._max_attempts:
+            log.error("Telegram queue job dropped after retries")
+            await backend.fail(token, None, 0)
+            return
+        job["attempt"] = attempt
+        delay = self._retry_delays[min(attempt - 1, len(self._retry_delays) - 1)]
+        if isinstance(backend, _RedisQueueBackend):
+            # Release the decoded media before waiting for a retry.
+            del kwargs
+            job.pop("kwargs")
+        await backend.fail(token, job, delay)
 
     async def send(self, chat_id: int, text: str, reply_markup=None) -> None:
         await self._enqueue(

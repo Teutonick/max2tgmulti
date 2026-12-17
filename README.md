@@ -33,7 +33,6 @@
 - Еженедельный backup SQLite опционален и по умолчанию выключен
 - Медиа не сохраняются на диск: файлы временно держатся только для ретрансляции, с жесткими лимитами 5MB для изображений и 20MB для остальных файлов
 - Очередь отправки в Telegram с воркерами и опциональным Redis backend для большого потока
-- Docker-ready: разворачивается одной командой
 
 ## Требования
 
@@ -80,9 +79,9 @@ cp .env.example .env
 | `DB_PATH` | нет | Путь к SQLite БД (по умолчанию `data/max2tg.sqlite3`) |
 | `APP_TIMEZONE` | нет | Глобальный часовой пояс для логов, отчетов, backup-имен и админских событий (по умолчанию `Europe/Moscow`) |
 | `DB_BACKUP_ENABLED` | нет | `true` — включить еженедельные backup-копии SQLite на диск (по умолчанию выключено) |
-| `REDIS_URL` | нет | URL Redis для внешней очереди отправки (по умолчанию `redis://127.0.0.1:6379/0`; в Docker Compose переопределяется на `redis://redis:6379/0`) |
+| `REDIS_URL` | нет | URL Redis для внешней очереди отправки (по умолчанию `redis://127.0.0.1:6379/0`) |
 | `REDIS_KEY_PREFIX` | нет | Глобальный префикс ключей Redis (по умолчанию `max2tg`) |
-| `TG_QUEUE_WORKERS` | нет | Количество воркеров отправки в TG |
+| `TG_QUEUE_WORKERS` | нет | Воркеры отправки в TG (по умолчанию `1`). Медиа обрабатываются по очереди даже при нескольких воркерах. |
 | `TG_MIN_SEND_INTERVAL_MS` | нет | Минимальный интервал между отправками (мс) |
 | `TG_QUEUE_MAX_ATTEMPTS` | нет | Количество попыток отправки через очередь |
 | `TG_QUEUE_JOB_TTL_SEC` | нет | TTL задания очереди отправки (сек, по умолчанию `300`) |
@@ -108,7 +107,7 @@ cp .env.example .env
 
 ## Запуск
 
-### 1. Без Docker: systemd + Redis на хосте (Linux)
+### Linux с systemd, .venv и Redis
 
 ```bash
 git clone git@github.com:Aist/max2tg.git max2tg
@@ -128,6 +127,8 @@ sudo apt install -y redis-server ffmpeg
 sudo systemctl enable --now redis-server
 redis-cli ping
 ```
+
+Для очереди используйте отдельный Redis с `save ""`, `appendonly no` и `maxmemory-policy noeviction`. Снимки RDB могут сохранить сообщения на диск, а вытеснение ключей может удалить очередь. При исчерпании памяти Redis отклонит новые записи. Не меняйте эти параметры для общего Redis без проверки других сервисов.
 
 В `.env` оставьте:
 
@@ -164,36 +165,6 @@ sudo systemctl restart max2tg
 sudo journalctl -u max2tg -f
 ```
 
-### 2. Docker Compose: бот + Redis вместе
-
-```bash
-git clone git@github.com:Aist/max2tg.git max2tg
-cd max2tg
-cp .env.example .env
-# отредактируйте .env
-docker compose up -d --build
-```
-
-Логи:
-
-```bash
-docker compose logs -f
-```
-
-Остановка:
-
-```bash
-docker compose down
-```
-
-`docker-compose.yml` поднимает Redis как отдельный сервис (`redis`) и автоматически переопределяет:
-
-```env
-REDIS_URL=redis://redis:6379/0
-```
-
-SQLite вынесена в bind-mount `./data:/app/data`, поэтому база не теряется при пересборке контейнера. Redis в Compose запущен без AOF/snapshot и без volume: очередь и временные медиа-байты не пишутся в Redis-хранилище на диск.
-
 ## Как это работает
 
 ```
@@ -221,8 +192,6 @@ max2tg/
 │   ├── storage.py        # SQLite-хранилище связок MAX↔TG
 │   └── account_manager.py # рантайм-менеджер мульти-аккаунтов
 ├── .env.example
-├── Dockerfile
-├── docker-compose.yml
 └── requirements.txt
 ```
 
@@ -249,7 +218,6 @@ Real-time message forwarding from **Max** messenger (max.ru) to **Telegram** —
 - Optional weekly SQLite backup (disabled by default)
 - Media is not persisted to disk: files are held only temporarily for relay, with hard caps of 5MB for images and 20MB for other files
 - Telegram outbound queue with workers and optional Redis backend for high throughput
-- Docker-ready: deploy with a single command
 
 ## Requirements
 
@@ -296,9 +264,9 @@ cp .env.example .env
 | `DB_PATH` | no | SQLite path (default `data/max2tg.sqlite3`) |
 | `APP_TIMEZONE` | no | Global timezone for logs, reports, backup names, and admin-visible event times (default `Europe/Moscow`) |
 | `DB_BACKUP_ENABLED` | no | `true` — enable weekly SQLite backup copies on disk (disabled by default) |
-| `REDIS_URL` | no | Redis URL for outbound queue backend (default `redis://127.0.0.1:6379/0`; overridden to `redis://redis:6379/0` in Docker Compose) |
+| `REDIS_URL` | no | Redis URL for outbound queue backend (default `redis://127.0.0.1:6379/0`) |
 | `REDIS_KEY_PREFIX` | no | Global Redis key prefix (default `max2tg`) |
-| `TG_QUEUE_WORKERS` | no | Number of TG sender workers |
+| `TG_QUEUE_WORKERS` | no | TG sender workers (default `1`). Media processing is serialized even with multiple workers. |
 | `TG_MIN_SEND_INTERVAL_MS` | no | Minimum delay between sends (ms) |
 | `TG_QUEUE_MAX_ATTEMPTS` | no | Number of queue send attempts |
 | `TG_QUEUE_JOB_TTL_SEC` | no | Outbound queue job TTL in seconds (default `300`) |
@@ -324,7 +292,7 @@ For admin:
 
 ## Running
 
-### 1. Without Docker: systemd + host Redis (Linux)
+### Linux with systemd, .venv and Redis
 
 ```bash
 git clone git@github.com:Aist/max2tg.git max2tg
@@ -344,6 +312,8 @@ sudo apt install -y redis-server ffmpeg
 sudo systemctl enable --now redis-server
 redis-cli ping
 ```
+
+Use a dedicated Redis instance with `save ""`, `appendonly no` and `maxmemory-policy noeviction`. RDB snapshots can persist messages to disk and key eviction can remove the queue. At the memory limit Redis rejects new writes. Check other services before changing a shared instance.
 
 Keep in `.env`:
 
@@ -380,36 +350,6 @@ sudo systemctl restart max2tg
 sudo journalctl -u max2tg -f
 ```
 
-### 2. Docker Compose: bot + Redis together
-
-```bash
-git clone git@github.com:Aist/max2tg.git max2tg
-cd max2tg
-cp .env.example .env
-# edit .env
-docker compose up -d --build
-```
-
-Logs:
-
-```bash
-docker compose logs -f
-```
-
-Stop:
-
-```bash
-docker compose down
-```
-
-`docker-compose.yml` starts Redis as a separate service (`redis`) and automatically overrides:
-
-```env
-REDIS_URL=redis://redis:6379/0
-```
-
-SQLite is persisted via bind mount `./data:/app/data`, so DB data survives container rebuilds. Compose Redis runs without AOF/snapshots and without a volume, so queued jobs and temporary media bytes are not written to Redis disk storage.
-
 ## How It Works
 
 ```
@@ -437,8 +377,6 @@ max2tg/
 │   ├── storage.py        # SQLite bindings storage
 │   └── account_manager.py # multi-account runtime manager
 ├── .env.example
-├── Dockerfile
-├── docker-compose.yml
 └── requirements.txt
 ```
 

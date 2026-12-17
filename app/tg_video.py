@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -86,7 +87,9 @@ async def prepare_video(data: bytes) -> tuple[bytes, dict]:
         return data, {}
     metadata = {}
     try:
-        with tempfile.TemporaryDirectory(prefix="relexa-video-") as directory:
+        # Existing Linux service units may not have TMPDIR set.
+        ram_dir = "/dev/shm" if sys.platform.startswith("linux") else None
+        with tempfile.TemporaryDirectory(prefix="relexa-video-", dir=ram_dir) as directory:
             source = Path(directory) / "in.mp4"
             target = Path(directory) / "out.mp4"
             source.write_bytes(data)
@@ -125,6 +128,7 @@ async def prepare_video(data: bytes) -> tuple[bytes, dict]:
                 "-c", "copy", "-movflags", "+faststart",
                 str(target),
             ) is not None and 0 < target.stat().st_size <= _MAX_VIDEO_BYTES:
+                source.unlink()
                 optimized = target.read_bytes()
                 if len(optimized) <= _MAX_VIDEO_BYTES and _mp4_faststart(optimized):
                     return optimized, {**metadata, "supports_streaming": True}

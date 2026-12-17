@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 from telegram import Bot
 from telegram.request import BaseRequest
@@ -107,15 +107,14 @@ class DeliveryQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_redis_worker_discards_expired_entries(self):
         backend = _RedisQueueBackend("redis://example.invalid", job_ttl_sec=60)
-        old = _serialize_job({"method": "send", "enqueued_at": 10, "kwargs": {"chat_id": 101, "text": "old"}})
-        fresh = _serialize_job({"method": "send", "enqueued_at": 100, "kwargs": {"chat_id": 101, "text": "new"}})
+        old = _serialize_job({"method": "send", "enqueued_at": 10, "kwargs": {"chat_id": 101, "text": "old"}}, {})
+        fresh = _serialize_job({"method": "send", "enqueued_at": 100, "kwargs": {"chat_id": 101, "text": "new"}}, {})
         backend._redis = AsyncMock()
         backend._redis.brpoplpush.side_effect = [old, fresh]
         with patch("app.message_queue.time.time", return_value=101):
-            job, token = await backend.get()
-        self.assertEqual(token, fresh)
+            self.assertIsNone(await backend.load(await backend.reserve()))
+            job = await backend.load(await backend.reserve())
         self.assertEqual(job["kwargs"]["text"], "new")
-        backend._redis.lrem.assert_awaited_once_with(backend._processing_key, 1, old)
 
     def test_queue_json_round_trip_preserves_media_keyboard_and_routing(self):
         markup = reply_keyboard(7, -42, False)
@@ -123,4 +122,54 @@ class DeliveryQueueTests(unittest.IsolatedAsyncioTestCase):
             "method": "send_photo", "attempt": 2, "enqueued_at": 100.5,
             "kwargs": {"chat_id": 101, "tenant_tg_user_id": 101, "data": b"\x00\xff", "reply_markup": markup},
         }
-        self.assertEqual(_deserialize_job(_serialize_job(job)), job)
+        blobs = {}
+        meta = _serialize_job(job, blobs)
+        self.assertIs(blobs["bin0"], job["kwargs"]["data"])
+        self.assertEqual(_deserialize_job(meta, blobs), job)
+        with self.assertRaises(ValueError):
+            _deserialize_job(meta, {})
+
+    def test_legacy_media_still_decodes(self):
+        payload = b'{"schema":1,"method":"send_video","kwargs":{"data":{"__max2tg_type__":"bytes","data":"AP8="}}}'
+        self.assertEqual(_deserialize_job(payload)["kwargs"]["data"], b"\x00\xff")
+
+    async def test_binary_album_retry_reuses_hash_and_ack_deletes_it(self):
+        backend = _RedisQueueBackend("redis://example.invalid")
+        pipe = MagicMock()
+        pipe.execute = AsyncMock()
+        backend._redis = MagicMock()
+        backend._redis.pipeline.return_value = pipe
+        job = {"method": "send_media_group", "kwargs": {
+            "chat_id": 101, "tenant_tg_user_id": 101,
+            "items": [{"data": b"one"}, {"data": b"two"}],
+        }}
+        await backend.put(job)
+        key = pipe.hset.call_args.args[0]
+        fields = pipe.hset.call_args.kwargs["mapping"]
+        pipe.expire.assert_called_once_with(key, 300)
+        token = pipe.lpush.call_args.args[1]
+        self.assertLess(len(token), 64)
+        backend._redis.hgetall = AsyncMock(side_effect=lambda _: {k.encode(): v for k, v in fields.items()})
+        restored = await backend.load(token)
+        self.assertEqual(restored["kwargs"], job["kwargs"])
+        restored["attempt"] = 1
+        await backend.fail(token, restored, 0)
+        retry = pipe.rpush.call_args.args[1]
+        self.assertEqual((await backend.load(retry))["attempt"], 1)
+        pipe.expire.assert_called_once()
+        pipe.hset.assert_called_once()
+        await backend.task_done(retry)
+        pipe.delete.assert_called_once_with(key)
+        pipe.lrem.assert_called_with(backend._processing_key, 1, retry)
+
+    async def test_one_worker_by_default_and_serial_media(self):
+        target = create_autospec(TelegramSender, instance=True)
+        queue = QueuedTelegramSender(target)
+        self.assertEqual(queue._workers_count, 1)
+        async with queue.media_lock:
+            await queue.send_video(101, b"video")
+            task = asyncio.create_task(queue._process_one())
+            await asyncio.sleep(0)
+            target.send_video.assert_not_awaited()
+        await asyncio.wait_for(task, 2)
+        target.send_video.assert_awaited_once()
