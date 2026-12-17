@@ -120,11 +120,11 @@ cp .env.example .env
 # отредактируйте .env
 ```
 
-Установите Redis на хосте:
+Установите Redis и FFmpeg на хосте. Бот использует ffprobe для определения длительности и размеров видео, а ffmpeg для подготовки MP4 к потоковому воспроизведению.
 
 ```bash
 sudo apt update
-sudo apt install -y redis-server
+sudo apt install -y redis-server ffmpeg
 sudo systemctl enable --now redis-server
 redis-cli ping
 ```
@@ -145,6 +145,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/max2tg
+Environment=TMPDIR=/dev/shm
 ExecStart=/opt/max2tg/.venv/bin/python -m app.main
 Restart=always
 RestartSec=10
@@ -335,11 +336,11 @@ cp .env.example .env
 # edit .env
 ```
 
-Install Redis on host:
+Install Redis and FFmpeg on the host. The bot uses ffprobe to read video duration and dimensions and ffmpeg to prepare MP4 files for streaming.
 
 ```bash
 sudo apt update
-sudo apt install -y redis-server
+sudo apt install -y redis-server ffmpeg
 sudo systemctl enable --now redis-server
 redis-cli ping
 ```
@@ -360,6 +361,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/max2tg
+Environment=TMPDIR=/dev/shm
 ExecStart=/opt/max2tg/.venv/bin/python -m app.main
 Restart=always
 RestartSec=10

@@ -43,7 +43,7 @@ class DeliveryQueueTests(unittest.IsolatedAsyncioTestCase):
         sender = object.__new__(TelegramSender)
         sender._bot = Bot("12345:local-test-token", request=request, get_updates_request=request)
         with patch("app.tg_sender.prepare_video", new=AsyncMock(return_value=(
-            b"video", {"width": 320, "height": 180, "supports_streaming": True},
+            b"video", {"width": 320, "height": 180, "duration": 7, "supports_streaming": True},
         ))):
             self.assertTrue(await sender.send_video(101, b"source"))
             self.assertTrue(await sender.send_media_group(101, [
@@ -54,12 +54,14 @@ class DeliveryQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(single_method, "sendVideo")
         self.assertEqual(single_body.parameters["width"], 320)
         self.assertEqual(single_body.parameters["height"], 180)
+        self.assertEqual(single_body.parameters["duration"], 7)
         self.assertTrue(single_body.parameters["supports_streaming"])
         self.assertEqual(method, "sendMediaGroup")
         media = json.loads(body.json_parameters["media"])
         self.assertEqual([item["type"] for item in media], ["photo", "video"])
         self.assertEqual((media[1]["width"], media[1]["height"]), (320, 180))
         self.assertTrue(media[1]["supports_streaming"])
+        self.assertEqual(media[1]["duration"], 7)
         files = body.multipart_data
         for item, content in zip(media, (b"image", b"video"), strict=True):
             self.assertTrue(item["media"].startswith("attach://"))

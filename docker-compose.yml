@@ -3,6 +3,8 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    tmpfs:
+      - /tmp:size=128m,mode=1777
     depends_on:
       - redis
     environment:

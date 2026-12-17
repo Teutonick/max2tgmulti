@@ -22,13 +22,13 @@ class VideoPreparationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await prepare_video(original), (original, {}))
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg and ffprobe")
-    async def test_makes_real_landscape_mp4_faststart_without_reencoding(self):
+    async def test_makes_real_portrait_mp4_faststart_without_reencoding(self):
         def generate():
             with tempfile.TemporaryDirectory() as directory:
                 source = Path(directory) / "sample.mp4"
                 subprocess.run([
                     shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi",
-                    "-i", "testsrc2=size=320x180:rate=8", "-t", "1",
+                    "-i", "testsrc2=size=180x320:rate=8", "-t", "2.5",
                     "-c:v", "libx264", str(source),
                 ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15)
                 return source.read_bytes()
@@ -37,5 +37,5 @@ class VideoPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_mp4_faststart(original))
         optimized, metadata = await prepare_video(original)
         self.assertTrue(_mp4_faststart(optimized))
-        self.assertEqual(metadata, {"width": 320, "height": 180, "supports_streaming": True})
+        self.assertEqual(metadata, {"width": 180, "height": 320, "duration": 3, "supports_streaming": True})
         self.assertEqual(await prepare_video(optimized), (optimized, metadata))

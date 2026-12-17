@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 import shutil
 import tempfile
 from pathlib import Path
@@ -93,16 +94,26 @@ async def prepare_video(data: bytes) -> tuple[bytes, dict]:
                 probe, "-v", "error", "-protocol_whitelist", "file",
                 "-f", "mov", "-select_streams", "V:0",
                 "-show_entries",
-                "stream=codec_name,width,height,display_aspect_ratio:stream_side_data=rotation",
+                "stream=codec_name,width,height,display_aspect_ratio,duration:"
+                "stream_side_data=rotation:format=duration",
                 "-of", "json", str(source), capture=True,
             )
             if not report:
                 return data, metadata
-            streams = json.loads(report).get("streams", [])
+            info = json.loads(report)
+            streams = info.get("streams", [])
             if not streams:
                 return data, metadata
             stream = streams[0]
             metadata = _dimensions(stream)
+            for value in (stream.get("duration"), info.get("format", {}).get("duration")):
+                try:
+                    seconds = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if 0 < seconds < 2**31 - 1:
+                    metadata["duration"] = math.ceil(seconds)
+                    break
             if stream.get("codec_name") != "h264":
                 return data, metadata
             if _mp4_faststart(data):
